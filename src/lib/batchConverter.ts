@@ -1,4 +1,5 @@
 import { ProjectFile } from "../types";
+import { apiUrl } from "./api";
 import { reconcileTargetScaffold } from "./scaffold";
 import { downloadFilesAsZip } from "./zipUtils";
 
@@ -342,7 +343,7 @@ async function sendBatchRequest(
     if (onAttempt) onAttempt(attempt);
 
     try {
-      const res = await fetch("/api/translate-and-run", {
+      const res = await fetch(apiUrl("/api/translate-and-run"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

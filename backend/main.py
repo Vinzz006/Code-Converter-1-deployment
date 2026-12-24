@@ -1,8 +1,12 @@
+import asyncio
 import os
 import pathlib
+import re
+import time
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, Header, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -21,10 +25,23 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# CORS Configuration
+# CORS Configuration: allow localhost for development + configured Vercel domain(s)
+_default_origins = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+]
+_env_origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv("ALLOWED_ORIGINS", os.getenv("FRONTEND_URL", "")).split(",")
+    if o.strip()
+]
+_allowed_origins = list(dict.fromkeys(_default_origins + _env_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -146,31 +163,55 @@ async def translate_and_run(
         instructions = request.conversion_instructions or request.additional_instructions
         ref_img = request.reference_image.dict() if request.reference_image else None
 
-        result = await loop.run(
-            source_code=request.source_code or "",
-            source_language=request.source_language,
-            target_language=request.target_language,
-            additional_instructions=instructions,
-            files=request.files,
-            target_frontend=request.target_frontend,
-            target_backend=request.target_backend,
-            source_frontend=request.source_frontend,
-            source_backend=request.source_backend,
+        result = await asyncio.wait_for(
+            loop.run(
+                source_code=request.source_code or "",
+                source_language=request.source_language,
+                target_language=request.target_language,
+                additional_instructions=instructions,
+                files=request.files,
+                target_frontend=request.target_frontend,
+                target_backend=request.target_backend,
+                source_frontend=request.source_frontend,
+                source_backend=request.source_backend,
+                total_budget_seconds=90.0,
+            ),
+            timeout=95.0,
         )
         return result
 
+    except (asyncio.TimeoutError, TimeoutError) as te:
+        return JSONResponse(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            content={
+                "success": False,
+                "error": "GatewayTimeout",
+                "detail": str(te) or "Translation request exceeded the 95s time budget.",
+            },
+        )
     except ValueError as ve:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "error": "BadRequest", "detail": str(ve)},
+        )
     except Exception as e:
         err_msg = str(e)
         if "401" in err_msg or "API_KEY_INVALID" in err_msg or "UNAUTHENTICATED" in err_msg or "ACCESS_TOKEN_TYPE_UNSUPPORTED" in err_msg or "API Key is missing" in err_msg:
-            raise HTTPException(
+            return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid API Key. Please check your key and try again.",
+                content={
+                    "success": False,
+                    "error": "Unauthorized",
+                    "detail": "Invalid API Key. Please check your key and try again.",
+                },
             )
-        raise HTTPException(
+        return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Code conversion error: {err_msg}",
+            content={
+                "success": False,
+                "error": type(e).__name__,
+                "detail": f"Code conversion error: {err_msg}",
+            },
         )
 
 

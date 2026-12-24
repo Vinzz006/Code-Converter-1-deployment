@@ -1,7 +1,8 @@
+import asyncio
 import os
 import pathlib
 import re
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List, Dict, Any
 from dotenv import load_dotenv
 from google import genai
 
@@ -102,28 +103,39 @@ class AIAgentService:
             # Explicitly pass the API key into the SDK Client
             self.client = genai.Client(api_key=self.api_key)
 
-    async def _generate_content_with_fallback(self, contents: Any) -> Any:
+    async def _generate_content_with_fallback(self, contents: Any, timeout: float = 35.0) -> Any:
         """
-        Calls Gemini API with the configured model (defaults to gemini-3.6-flash).
-        If a 404 or deprecated model error occurs, automatically recovers using gemini-3.6-flash.
+        Calls Gemini API with the configured model (defaults to gemini-3.6-flash)
+        and enforces an explicit async timeout.
         """
         if not self.model_name or any(dep in self.model_name.lower() for dep in ["2.5", "2.0", "1.5"]):
             self.model_name = RECOMMENDED_GEMINI_MODEL
 
         try:
-            return await self.client.aio.models.generate_content(
-                model=self.model_name,
-                contents=contents,
+            return await asyncio.wait_for(
+                self.client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                ),
+                timeout=timeout,
             )
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"Gemini API call timed out after {timeout:.1f}s")
         except Exception as e:
             err_str = str(e).lower()
             if "404" in err_str or "not found" in err_str or "no longer available" in err_str or "2.5" in err_str or "deprecated" in err_str:
                 print(f"[AIAgentService] Model {self.model_name} unavailable ({e}). Falling back to {RECOMMENDED_GEMINI_MODEL}...")
                 self.model_name = RECOMMENDED_GEMINI_MODEL
-                return await self.client.aio.models.generate_content(
-                    model=RECOMMENDED_GEMINI_MODEL,
-                    contents=contents,
-                )
+                try:
+                    return await asyncio.wait_for(
+                        self.client.aio.models.generate_content(
+                            model=RECOMMENDED_GEMINI_MODEL,
+                            contents=contents,
+                        ),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError:
+                    raise TimeoutError(f"Gemini API fallback call timed out after {timeout:.1f}s")
             raise e
 
     def _extract_start_cmd(self, raw_text: str, target_lang: str) -> str:
@@ -257,6 +269,7 @@ class AIAgentService:
         target_backend: Optional[str] = None,
         source_frontend: Optional[str] = None,
         source_backend: Optional[str] = None,
+        timeout: float = 35.0,
     ) -> Tuple[List[Dict[str, str]], str, str]:
         """
         Translates multi-file or single-file project from source_lang to target_lang.
@@ -319,7 +332,7 @@ Translate the following complete multi-file project into the target architecture
 {f"Additional instructions: {additional_instructions}" if additional_instructions else ""}
 """
 
-        response = await self._generate_content_with_fallback(contents=prompt)
+        response = await self._generate_content_with_fallback(contents=prompt, timeout=timeout)
 
         raw_text = response.text or ""
         parsed_files, start_cmd, main_code = self.parse_multi_file_output(raw_text, target_lang)
@@ -405,6 +418,7 @@ if __name__ == "__main__":
         source_files: List[Dict[str, str]],
         source_lang: str,
         attempt_number: int,
+        timeout: float = 35.0,
     ) -> Tuple[List[Dict[str, str]], str, str]:
         """
         Analyzes broken translated files and error trace to repair multi-file project.
@@ -448,7 +462,7 @@ The multi-file project translated into {target_lang} failed during execution.
 @@@ START_CMD: [command] @@@
 """
 
-        response = await self._generate_content_with_fallback(contents=prompt)
+        response = await self._generate_content_with_fallback(contents=prompt, timeout=timeout)
 
         raw_text = response.text or ""
         return self.parse_multi_file_output(raw_text, target_lang)

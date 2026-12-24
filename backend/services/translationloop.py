@@ -34,6 +34,7 @@ class TranslationLoopResult(BaseModel):
     max_attempts: int
     history: List[DebugStep]
     total_duration: float
+    verification_status: str = "verified"
 
 
 class AgenticTranslationLoop:
@@ -58,6 +59,7 @@ class AgenticTranslationLoop:
         target_backend: Optional[str] = None,
         source_frontend: Optional[str] = None,
         source_backend: Optional[str] = None,
+        total_budget_seconds: float = 90.0,
     ) -> TranslationLoopResult:
         """
         Executes the full agentic loop for multi-file or single-file projects:
@@ -76,11 +78,20 @@ class AgenticTranslationLoop:
         current_error: Optional[str] = None
         current_preview_url: Optional[str] = None
         is_successful = False
+        verification_status = "verified"
         attempts_count = 0
 
         # Attempt Loop
         for attempt in range(1, self.max_attempts + 1):
+            remaining_budget = total_budget_seconds - (time.time() - loop_start_time)
+            if remaining_budget <= 3.0:
+                current_error = f"Total request time budget ({total_budget_seconds:.0f}s) exceeded before attempt #{attempt}."
+                verification_status = "failed"
+                is_successful = False
+                break
+
             attempts_count = attempt
+            llm_timeout = min(35.0, max(5.0, remaining_budget - 2.0))
 
             if attempt == 1:
                 # Initial Translation via Gemini
@@ -94,6 +105,7 @@ class AgenticTranslationLoop:
                     target_backend=target_backend,
                     source_frontend=source_frontend,
                     source_backend=source_backend,
+                    timeout=llm_timeout,
                 )
                 step_status = "translated"
                 step_explanation = f"Initial translation ({len(current_files)} files) from {source_language} to {target_language} generated."
@@ -108,15 +120,26 @@ class AgenticTranslationLoop:
                     source_files=source_input,
                     source_lang=source_language,
                     attempt_number=attempt,
+                    timeout=llm_timeout,
                 )
                 step_status = "fixed"
                 step_explanation = f"Agentic fix applied for {len(current_files)} files based on attempt #{attempt-1} diagnostics."
+
+            remaining_after_llm = total_budget_seconds - (time.time() - loop_start_time)
+            if remaining_after_llm <= 2.0:
+                current_error = f"Total request time budget ({total_budget_seconds:.0f}s) exceeded before sandbox execution."
+                verification_status = "failed"
+                is_successful = False
+                break
+
+            sandbox_timeout = int(min(30.0, max(5.0, remaining_after_llm - 1.0)))
 
             # Execute in Sandbox
             exec_result = await self.sandbox_service.execute_code(
                 code=current_code,
                 language=target_language,
                 start_cmd=current_start_cmd,
+                timeout_seconds=sandbox_timeout,
             )
 
             current_stdout = exec_result.get("stdout", "")
@@ -124,7 +147,27 @@ class AgenticTranslationLoop:
             current_error = exec_result.get("error")
             current_preview_url = exec_result.get("preview_url")
             exec_time = exec_result.get("execution_time", 0.0)
+            exec_verification = exec_result.get("verification_status", "verified" if exec_result.get("success", False) else "failed")
+
+            if exec_verification == "not verified":
+                verification_status = "not verified"
+                is_successful = True
+                history.append(
+                    DebugStep(
+                        attempt=attempt,
+                        code=current_code,
+                        status="not verified",
+                        stdout=current_stdout,
+                        stderr=current_stderr,
+                        error=None,
+                        execution_time=exec_time,
+                        explanation=f"Translation generated; sandbox execution is not supported for {target_language} (marked not verified, skipping retries).",
+                    )
+                )
+                break
+
             is_successful = exec_result.get("success", False)
+            verification_status = "verified" if is_successful else "failed"
 
             # Record step in debugging history
             history.append(
@@ -144,8 +187,15 @@ class AgenticTranslationLoop:
             if is_successful:
                 break
 
-        # If preview_url is not set yet but execution succeeded, try launching preview server
-        if is_successful and not current_preview_url:
+        # Only launch preview server for web languages when budget remains
+        web_langs = {"html", "javascript", "js", "typescript", "ts", "react", "vue", "next", "web"}
+        if (
+            is_successful
+            and verification_status == "verified"
+            and not current_preview_url
+            and target_language.lower().strip() in web_langs
+            and (total_budget_seconds - (time.time() - loop_start_time)) > 10.0
+        ):
             server_res = await self.sandbox_service.start_preview_server(
                 code=current_code,
                 start_cmd=current_start_cmd,
@@ -157,7 +207,9 @@ class AgenticTranslationLoop:
         total_duration = round(time.time() - loop_start_time, 3)
 
         # Formulate terminal output
-        if is_successful:
+        if verification_status == "not verified":
+            terminal_output = f"[not verified] Sandbox execution is not supported for {target_language}. Returning translated code without verification."
+        elif is_successful:
             terminal_output = current_stdout or f"Project ({len(current_files)} files) built and executed successfully."
         else:
             terminal_output = (
@@ -178,4 +230,5 @@ class AgenticTranslationLoop:
             max_attempts=self.max_attempts,
             history=history,
             total_duration=total_duration,
+            verification_status=verification_status,
         )

@@ -1,4 +1,6 @@
+import asyncio
 import os
+import re
 import time
 from typing import Dict, Any, Optional
 from dotenv import load_dotenv
@@ -105,6 +107,38 @@ class SandboxExecutionService:
                 "error": str(e),
             }
 
+    SUPPORTED_KERNEL_LANGUAGES = {
+        "python": "python",
+        "py": "python",
+        "javascript": "javascript",
+        "js": "javascript",
+        "r": "r",
+        "bash": "bash",
+        "sh": "bash",
+    }
+
+    @staticmethod
+    def _extract_java_class_name(code: str) -> str:
+        public_match = re.search(r"\bpublic\s+class\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+        if public_match:
+            return public_match.group(1)
+        class_match = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+        if class_match:
+            return class_match.group(1)
+        return "Main"
+
+    @staticmethod
+    async def _close_sandbox(sandbox: Any) -> None:
+        if sandbox is None:
+            return
+        try:
+            if hasattr(sandbox, "kill"):
+                await asyncio.wait_for(sandbox.kill(), timeout=5.0)
+            elif hasattr(sandbox, "close"):
+                await asyncio.wait_for(sandbox.close(), timeout=5.0)
+        except Exception as close_err:
+            print(f"[Sandbox Close] Error closing sandbox: {close_err}")
+
     async def execute_code(
         self,
         code: str,
@@ -114,17 +148,36 @@ class SandboxExecutionService:
     ) -> Dict[str, Any]:
         """
         Spins up an asynchronous E2B Code Interpreter sandbox to execute translated code.
-        Captures stdout, stderr, and exception objects.
-        Also obtains preview_url when available.
+        Supports Python, JavaScript, R, Bash, and compiled Java (via javac/java).
+        Unsupported languages return verification_status='not verified' without falling back to Python.
         """
         api_key = self.api_key or os.getenv("E2B_API_KEY")
-        
+        lang_lower = (language or "").lower().strip()
+
+        is_java = lang_lower == "java"
+        kernel_lang = self.SUPPORTED_KERNEL_LANGUAGES.get(lang_lower)
+
+        # Never fall back to Python for unsupported languages
+        if not is_java and kernel_lang is None:
+            return {
+                "success": True,
+                "verified": False,
+                "verification_status": "not verified",
+                "stdout": "",
+                "stderr": "",
+                "error": None,
+                "execution_time": 0.0,
+                "preview_url": None,
+            }
+
         # Check if E2B SDK is available and configured
         try:
             from e2b_code_interpreter import AsyncSandbox  # type: ignore
         except ImportError:
             return {
                 "success": False,
+                "verified": False,
+                "verification_status": "error",
                 "stdout": "",
                 "stderr": "e2b-code-interpreter package is not installed or available.",
                 "error": "DependencyNotFoundError: e2b-code-interpreter",
@@ -138,23 +191,72 @@ class SandboxExecutionService:
         error_msg: Optional[str] = None
         is_success = False
         preview_url: Optional[str] = None
-
-        # Determine language runner wrapper if needed
-        lang_lower = language.lower().strip()
         exec_code = code
+        sandbox = None
 
         try:
-            # Instantiate the AsyncSandbox using E2B API Key
             sandbox_kwargs = {}
             if api_key:
                 sandbox_kwargs["api_key"] = api_key
 
-            async with await AsyncSandbox.create(**sandbox_kwargs) as sandbox:
-                # Set execution timeout
-                execution = await sandbox.run_code(
-                    exec_code,
-                    language=lang_lower if lang_lower in ["python", "js", "javascript", "r", "bash"] else "python",
-                    timeout=timeout_seconds,
+            sandbox = await asyncio.wait_for(
+                AsyncSandbox.create(**sandbox_kwargs),
+                timeout=min(float(timeout_seconds), 25.0),
+            )
+
+            if is_java:
+                # Verify JDK (javac) exists in the sandbox
+                jdk_check = await asyncio.wait_for(
+                    sandbox.commands.run("javac -version"),
+                    timeout=10.0,
+                )
+                if getattr(jdk_check, "exit_code", 1) != 0:
+                    jdk_err = (getattr(jdk_check, "stderr", "") or getattr(jdk_check, "stdout", "") or "javac not found").strip()
+                    error_msg = f"EnvironmentError: JDK (javac) is not available in sandbox: {jdk_err}"
+                    stderr_parts.append(error_msg)
+                    is_success = False
+                else:
+                    class_name = self._extract_java_class_name(exec_code)
+                    java_file = f"{class_name}.java"
+                    await asyncio.wait_for(sandbox.files.write(java_file, exec_code), timeout=10.0)
+
+                    compile_res = await asyncio.wait_for(
+                        sandbox.commands.run(f"javac {java_file}"),
+                        timeout=float(timeout_seconds),
+                    )
+                    if getattr(compile_res, "stdout", ""):
+                        stdout_parts.append(compile_res.stdout.strip())
+                    if getattr(compile_res, "stderr", ""):
+                        stderr_parts.append(compile_res.stderr.strip())
+
+                    if getattr(compile_res, "exit_code", 1) != 0:
+                        comp_err = (getattr(compile_res, "stderr", "") or getattr(compile_res, "stdout", "") or "javac compilation failed").strip()
+                        error_msg = f"CompilationError: {comp_err}"
+                        is_success = False
+                    else:
+                        run_res = await asyncio.wait_for(
+                            sandbox.commands.run(f"java {class_name}"),
+                            timeout=float(timeout_seconds),
+                        )
+                        if getattr(run_res, "stdout", ""):
+                            stdout_parts.append(run_res.stdout.strip())
+                        if getattr(run_res, "stderr", ""):
+                            stderr_parts.append(run_res.stderr.strip())
+
+                        if getattr(run_res, "exit_code", 1) != 0:
+                            run_err = (getattr(run_res, "stderr", "") or getattr(run_res, "stdout", "") or f"java exited with code {run_res.exit_code}").strip()
+                            error_msg = f"RuntimeError: {run_err}"
+                            is_success = False
+                        else:
+                            is_success = True
+            else:
+                execution = await asyncio.wait_for(
+                    sandbox.run_code(
+                        exec_code,
+                        language=kernel_lang,
+                        timeout=timeout_seconds,
+                    ),
+                    timeout=float(timeout_seconds) + 5.0,
                 )
 
                 # Extract stdout logs
@@ -173,7 +275,6 @@ class SandboxExecutionService:
                     error_msg = f"{error_name}: {error_value}\n{error_trace}".strip()
                     is_success = False
                 elif stderr_parts:
-                    # Check if stderr indicates fatal error
                     combined_stderr = "\n".join(stderr_parts).strip()
                     if not stdout_parts and combined_stderr:
                         error_msg = combined_stderr
@@ -183,28 +284,25 @@ class SandboxExecutionService:
                 else:
                     is_success = True
 
-                # If requested or applicable, execute the background server & get preview host
-                if is_success and start_cmd:
-                    try:
-                        if hasattr(sandbox, "commands") and hasattr(sandbox.commands, "run"):
-                            await sandbox.commands.run(start_cmd, background=True)
-                        if hasattr(sandbox, "get_host"):
-                            host = sandbox.get_host(3000)
-                            preview_url = f"https://{host}"
-                    except Exception as server_err:
-                        print(f"Preview server notice: {server_err}")
-
+        except asyncio.TimeoutError:
+            error_msg = f"TimeoutError: Sandbox execution timed out after {timeout_seconds}s"
+            stderr_parts.append(error_msg)
+            is_success = False
         except Exception as e:
             error_msg = f"{type(e).__name__}: {str(e)}"
             stderr_parts.append(error_msg)
             is_success = False
+        finally:
+            await self._close_sandbox(sandbox)
 
         execution_duration = round(time.time() - start_time, 3)
 
         return {
             "success": is_success and not bool(error_msg),
-            "stdout": "\n".join(stdout_parts).strip(),
-            "stderr": "\n".join(stderr_parts).strip(),
+            "verified": is_success and not bool(error_msg),
+            "verification_status": "verified" if (is_success and not bool(error_msg)) else "failed",
+            "stdout": "\n".join([p for p in stdout_parts if p]).strip(),
+            "stderr": "\n".join([p for p in stderr_parts if p]).strip(),
             "error": error_msg,
             "execution_time": execution_duration,
             "preview_url": preview_url,
