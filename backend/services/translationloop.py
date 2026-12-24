@@ -91,7 +91,7 @@ class AgenticTranslationLoop:
                 break
 
             attempts_count = attempt
-            llm_timeout = min(35.0, max(5.0, remaining_budget - 2.0))
+            llm_timeout = min(55.0, max(5.0, remaining_budget - 15.0))
 
             if attempt == 1:
                 # Initial Translation via Gemini

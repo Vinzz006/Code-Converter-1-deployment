@@ -103,7 +103,7 @@ class AIAgentService:
             # Explicitly pass the API key into the SDK Client
             self.client = genai.Client(api_key=self.api_key)
 
-    async def _generate_content_with_fallback(self, contents: Any, timeout: float = 35.0) -> Any:
+    async def _generate_content_with_fallback(self, contents: Any, timeout: float = 55.0) -> Any:
         """
         Calls Gemini API with the configured model (defaults to gemini-3.6-flash)
         and enforces an explicit async timeout.
