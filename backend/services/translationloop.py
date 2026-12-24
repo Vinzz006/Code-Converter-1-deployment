@@ -91,7 +91,7 @@ class AgenticTranslationLoop:
                 break
 
             attempts_count = attempt
-            llm_timeout = min(55.0, max(5.0, remaining_budget - 15.0))
+            llm_timeout = min(40.0, max(5.0, remaining_budget - 15.0))
 
             if attempt == 1:
                 # Initial Translation via Gemini
@@ -106,6 +106,7 @@ class AgenticTranslationLoop:
                     source_frontend=source_frontend,
                     source_backend=source_backend,
                     timeout=llm_timeout,
+                    budget_remaining=remaining_budget,
                 )
                 step_status = "translated"
                 step_explanation = f"Initial translation ({len(current_files)} files) from {source_language} to {target_language} generated."
@@ -121,6 +122,7 @@ class AgenticTranslationLoop:
                     source_lang=source_language,
                     attempt_number=attempt,
                     timeout=llm_timeout,
+                    budget_remaining=remaining_budget,
                 )
                 step_status = "fixed"
                 step_explanation = f"Agentic fix applied for {len(current_files)} files based on attempt #{attempt-1} diagnostics."

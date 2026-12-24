@@ -1,10 +1,15 @@
 import asyncio
+import logging
 import os
 import pathlib
 import re
+import time
 from typing import Optional, Tuple, List, Dict, Any
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
+
+logger = logging.getLogger(__name__)
 
 # Force load the .env file from backend directory and project root
 _backend_dir = pathlib.Path(__file__).resolve().parent.parent
@@ -100,43 +105,177 @@ class AIAgentService:
             print("Warning: GEMINI_API_KEY is missing from the environment!")
             self.client = None
         else:
-            # Explicitly pass the API key into the SDK Client
-            self.client = genai.Client(api_key=self.api_key)
+            self.client = self._create_client(self.api_key)
 
-    async def _generate_content_with_fallback(self, contents: Any, timeout: float = 55.0) -> Any:
+    @staticmethod
+    def _create_client(api_key: str) -> genai.Client:
+        """Creates a Gemini client with SDK automatic retries disabled."""
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1)
+            ),
+        )
+
+    @staticmethod
+    def _extract_error_code(exc: Exception) -> str:
+        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if code is not None:
+            return str(code)
+        msg = str(exc)
+        for known in ("429", "503", "404", "401", "403", "500"):
+            if known in msg:
+                return known
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            return "TIMEOUT"
+        return type(exc).__name__
+
+    @staticmethod
+    def _extract_token_usage(response: Any) -> Dict[str, Optional[int]]:
+        usage = getattr(response, "usage_metadata", None)
+        if not usage:
+            return {}
+        return {
+            "prompt_tokens": getattr(usage, "prompt_token_count", None),
+            "output_tokens": getattr(usage, "candidates_token_count", None),
+            "thought_tokens": getattr(usage, "thoughts_token_count", None),
+            "total_tokens": getattr(usage, "total_token_count", None),
+        }
+
+    @staticmethod
+    def _log_gemini_call(
+        model: str,
+        prompt_size: int,
+        time_taken: float,
+        token_usage: Dict[str, Optional[int]],
+        error_code: Optional[str],
+        attempt: int = 1,
+    ) -> None:
+        log_msg = (
+            f"[GeminiCall] attempt={attempt} model={model} prompt_chars={prompt_size} "
+            f"time_s={time_taken:.3f} tokens={token_usage or 'n/a'} error_code={error_code or 'none'}"
+        )
+        logger.info(log_msg)
+        print(log_msg)
+
+    async def _invoke_generate_content(
+        self,
+        model: str,
+        contents: Any,
+        timeout: float,
+        config: Optional[types.GenerateContentConfig] = None,
+        attempt: int = 1,
+    ) -> Any:
+        prompt_size = len(contents) if isinstance(contents, str) else len(str(contents))
+        call_start = time.time()
+        try:
+            kwargs: Dict[str, Any] = {"model": model, "contents": contents}
+            if config is not None:
+                kwargs["config"] = config
+            response = await asyncio.wait_for(
+                self.client.aio.models.generate_content(**kwargs),
+                timeout=timeout,
+            )
+            elapsed = round(time.time() - call_start, 3)
+            self._log_gemini_call(
+                model=model,
+                prompt_size=prompt_size,
+                time_taken=elapsed,
+                token_usage=self._extract_token_usage(response),
+                error_code=None,
+                attempt=attempt,
+            )
+            return response
+        except asyncio.TimeoutError:
+            elapsed = round(time.time() - call_start, 3)
+            self._log_gemini_call(
+                model=model,
+                prompt_size=prompt_size,
+                time_taken=elapsed,
+                token_usage={},
+                error_code="TIMEOUT",
+                attempt=attempt,
+            )
+            raise TimeoutError(f"Gemini API call timed out after {timeout:.1f}s")
+        except Exception as e:
+            elapsed = round(time.time() - call_start, 3)
+            err_code = self._extract_error_code(e)
+            self._log_gemini_call(
+                model=model,
+                prompt_size=prompt_size,
+                time_taken=elapsed,
+                token_usage={},
+                error_code=err_code,
+                attempt=attempt,
+            )
+            raise
+
+    async def _generate_content_with_fallback(
+        self,
+        contents: Any,
+        timeout: float = 40.0,
+        config: Optional[types.GenerateContentConfig] = None,
+        budget_remaining: Optional[float] = None,
+    ) -> Any:
         """
-        Calls Gemini API with the configured model (defaults to gemini-3.6-flash)
-        and enforces an explicit async timeout.
+        Calls Gemini API with the configured model (defaults to gemini-3.6-flash),
+        a ~40s first-call timeout, and at most one retry on timeout or 503 if budget allows.
+        Returns a clear rate-limit error on 429.
         """
         if not self.model_name or any(dep in self.model_name.lower() for dep in ["2.5", "2.0", "1.5"]):
             self.model_name = RECOMMENDED_GEMINI_MODEL
 
-        try:
-            return await asyncio.wait_for(
-                self.client.aio.models.generate_content(
+        start_all = time.time()
+        first_timeout = min(40.0, timeout)
+        if budget_remaining is not None:
+            first_timeout = min(first_timeout, max(5.0, budget_remaining - 5.0))
+
+        for attempt in (1, 2):
+            current_timeout = first_timeout
+            if attempt == 2:
+                total_budget = budget_remaining if budget_remaining is not None else (timeout * 2)
+                remaining = total_budget - (time.time() - start_all)
+                if remaining < 15.0:
+                    raise TimeoutError(
+                        f"Gemini API call timed out and remaining budget ({remaining:.1f}s) is insufficient for retry"
+                    )
+                current_timeout = min(35.0, max(10.0, remaining - 5.0))
+
+            try:
+                return await self._invoke_generate_content(
                     model=self.model_name,
                     contents=contents,
-                ),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"Gemini API call timed out after {timeout:.1f}s")
-        except Exception as e:
-            err_str = str(e).lower()
-            if "404" in err_str or "not found" in err_str or "no longer available" in err_str or "2.5" in err_str or "deprecated" in err_str:
-                print(f"[AIAgentService] Model {self.model_name} unavailable ({e}). Falling back to {RECOMMENDED_GEMINI_MODEL}...")
-                self.model_name = RECOMMENDED_GEMINI_MODEL
-                try:
-                    return await asyncio.wait_for(
-                        self.client.aio.models.generate_content(
+                    timeout=current_timeout,
+                    config=config,
+                    attempt=attempt,
+                )
+            except Exception as e:
+                err_code = self._extract_error_code(e)
+                err_str = str(e).lower()
+
+                if err_code == "429" or "resource_exhausted" in err_str:
+                    raise ValueError("Gemini API rate limit reached (429). Please wait and try again.") from e
+
+                if err_code == "404" or "not found" in err_str or "no longer available" in err_str or "deprecated" in err_str:
+                    if self.model_name != RECOMMENDED_GEMINI_MODEL:
+                        print(f"[AIAgentService] Model {self.model_name} unavailable. Falling back to {RECOMMENDED_GEMINI_MODEL}...")
+                        self.model_name = RECOMMENDED_GEMINI_MODEL
+                        return await self._invoke_generate_content(
                             model=RECOMMENDED_GEMINI_MODEL,
                             contents=contents,
-                        ),
-                        timeout=timeout,
-                    )
-                except asyncio.TimeoutError:
-                    raise TimeoutError(f"Gemini API fallback call timed out after {timeout:.1f}s")
-            raise e
+                            timeout=current_timeout,
+                            config=config,
+                            attempt=attempt,
+                        )
+                    raise
+
+                is_retriable = err_code in ("TIMEOUT", "503") or "service unavailable" in err_str
+                if attempt == 1 and is_retriable:
+                    total_budget = budget_remaining if budget_remaining is not None else (timeout * 2)
+                    remaining = total_budget - (time.time() - start_all)
+                    if remaining >= 15.0:
+                        continue
+                raise
 
     def _extract_start_cmd(self, raw_text: str, target_lang: str) -> str:
         """
@@ -269,7 +408,8 @@ class AIAgentService:
         target_backend: Optional[str] = None,
         source_frontend: Optional[str] = None,
         source_backend: Optional[str] = None,
-        timeout: float = 35.0,
+        timeout: float = 40.0,
+        budget_remaining: Optional[float] = None,
     ) -> Tuple[List[Dict[str, str]], str, str]:
         """
         Translates multi-file or single-file project from source_lang to target_lang.
@@ -279,7 +419,7 @@ class AIAgentService:
             self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
             if not self.api_key:
                 raise ValueError("GEMINI_API_KEY is not configured in the environment.")
-            self.client = genai.Client(api_key=self.api_key)
+            self.client = self._create_client(self.api_key)
 
         files_input = files or []
         source_files_section = self.build_multi_file_prompt(files_input, source_code, source_lang)
@@ -332,7 +472,15 @@ Translate the following complete multi-file project into the target architecture
 {f"Additional instructions: {additional_instructions}" if additional_instructions else ""}
 """
 
-        response = await self._generate_content_with_fallback(contents=prompt, timeout=timeout)
+        translation_config = types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level="low")
+        )
+        response = await self._generate_content_with_fallback(
+            contents=prompt,
+            timeout=timeout,
+            config=translation_config,
+            budget_remaining=budget_remaining,
+        )
 
         raw_text = response.text or ""
         parsed_files, start_cmd, main_code = self.parse_multi_file_output(raw_text, target_lang)
@@ -418,7 +566,8 @@ if __name__ == "__main__":
         source_files: List[Dict[str, str]],
         source_lang: str,
         attempt_number: int,
-        timeout: float = 35.0,
+        timeout: float = 40.0,
+        budget_remaining: Optional[float] = None,
     ) -> Tuple[List[Dict[str, str]], str, str]:
         """
         Analyzes broken translated files and error trace to repair multi-file project.
@@ -428,7 +577,7 @@ if __name__ == "__main__":
             self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
             if not self.api_key:
                 raise ValueError("GEMINI_API_KEY is not configured in the environment.")
-            self.client = genai.Client(api_key=self.api_key)
+            self.client = self._create_client(self.api_key)
 
         source_section = self.build_multi_file_prompt(source_files, source_lang=source_lang)
         broken_section = self.build_multi_file_prompt(broken_files, source_lang=target_lang)
@@ -462,7 +611,15 @@ The multi-file project translated into {target_lang} failed during execution.
 @@@ START_CMD: [command] @@@
 """
 
-        response = await self._generate_content_with_fallback(contents=prompt, timeout=timeout)
+        fix_config = types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level="low")
+        )
+        response = await self._generate_content_with_fallback(
+            contents=prompt,
+            timeout=timeout,
+            config=fix_config,
+            budget_remaining=budget_remaining,
+        )
 
         raw_text = response.text or ""
         return self.parse_multi_file_output(raw_text, target_lang)
@@ -475,7 +632,7 @@ The multi-file project translated into {target_lang} failed during execution.
             self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
             if not self.api_key:
                 raise ValueError("GEMINI_API_KEY is not configured in the environment.")
-            self.client = genai.Client(api_key=self.api_key)
+            self.client = self._create_client(self.api_key)
 
         file_tree = "\n".join([f["path"] for f in files if f.get("path")])
         configs = [f for f in files if any(k in f.get("path", "").lower() for k in ["package.json", "requirements.txt", "pom.xml", "build.gradle", "go.mod", "cargo.toml", "settings.py"])]

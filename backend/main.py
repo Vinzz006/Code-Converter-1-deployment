@@ -190,6 +190,11 @@ async def translate_and_run(
             },
         )
     except ValueError as ve:
+        if "rate limit reached" in str(ve).lower() or "429" in str(ve):
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"success": False, "error": "RateLimitReached", "detail": str(ve)},
+            )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"success": False, "error": "BadRequest", "detail": str(ve)},
